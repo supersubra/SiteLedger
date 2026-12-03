@@ -73,3 +73,47 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             for actor in ["supervisor", "siteengineer"]:
                 claim = (await self.decision(claim, actor, "Approve")).json()
             self.assertEqual(claim["reviewer"], next_reviewer)
+
+    async def test_individual_accounts_and_assignments(self):
+        from backend.app import password_digest, transaction
+        salt = "ab" * 16
+        encoded = salt + ":" + password_digest("personal", salt)
+        project, building = "Coimbatore test site", "Workshop"
+        with transaction() as db:
+            db.execute("INSERT INTO buildings VALUES(?,?)", (project, building))
+            for account, role in (("field.one", "technician"), ("field.two", "technician"),
+                                  ("site.lead", "supervisor"), ("site.eng", "siteengineer")):
+                db.execute("INSERT INTO accounts VALUES(?,?,?)", (account, role, encoded))
+                db.execute("INSERT INTO assignments VALUES(?,?)", (account, project))
+
+        for account in ("field.one", "field.two", "site.lead", "site.eng"):
+            login = await self.api.post("/v1/login", json={"account": account, "password": "personal"})
+            self.assertEqual(login.json()["locations"], [{"project": project, "building": building}])
+            self.headers[account] = {"Authorization": "Bearer " + login.json()["token"]}
+        bad = await self.api.post("/v1/login", json={"account": "field.one", "password": "test"})
+        self.assertEqual(bad.status_code, 401)
+
+        data = dict(self.payload(3, 40000), project=project, building=building)
+        created = await self.api.post("/v1/claims", json=data, headers=self.headers["field.one"])
+        self.assertEqual(created.status_code, 200, created.text)
+        claim = created.json()
+        url = f"/v1/claims/{claim['id']}/receipt"
+        for account in ("field.two", "supervisor"):
+            self.assertEqual((await self.api.get("/v1/claims", headers=self.headers[account])).json(), [])
+            self.assertEqual((await self.api.get(url, headers=self.headers[account])).status_code, 404)
+        self.assertEqual((await self.decision(claim, "supervisor", "Approve")).status_code, 404)
+        self.assertEqual((await self.submit(data)).status_code, 422)
+        params = {"project": project, "building": building}
+        self.assertEqual((await self.api.get("/v1/comparison", params=params,
+                                             headers=self.headers["technician"])).status_code, 422)
+
+        for account, action in (("site.lead", "Approve"), ("site.eng", "Approve"),
+                                ("headoffice", "Mark payable"), ("headoffice", "Pay")):
+            extra = {"payment_date": "2026-12-01", "reference": "LOCAL"} if action == "Pay" else {}
+            response = await self.decision(claim, account, action, **extra)
+            self.assertEqual(response.status_code, 200, response.text)
+            claim = response.json()
+        self.assertEqual(claim["history"][1]["actor"], "site.lead")
+        totals = await self.api.get("/v1/comparison", params=params, headers=self.headers["site.lead"])
+        self.assertEqual(totals.json()["actual_paise"], 120000)
+        self.assertEqual((await self.comparison())["actual_paise"], 0)
